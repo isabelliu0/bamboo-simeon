@@ -41,6 +41,12 @@ public:
 
   inline ~JointInterpolator() {};
 
+  // Start the next Reset() from its q_start (the measured pose) instead of
+  // chaining from the previous goal. Call at the start of every trajectory:
+  // after an aborted trajectory the arm is not at the previous goal, and
+  // chaining would make the first setpoint jump back to it.
+  inline void StartNewTrajectory() { first_goal_ = true; }
+
   inline void Reset(const double &time_sec,
                     const Eigen::Matrix<double, 7, 1> &q_start,
                     const Eigen::Matrix<double, 7, 1> &q_goal, const int &rate,
@@ -92,7 +98,8 @@ public:
       start_ = true;
     }
 
-    if (last_time_ + dt_ <= time_sec) {
+    // tolerance for floating-point rounding
+    if (last_time_ + dt_ <= time_sec + 1e-9) {
       double t =
           std::min(std::max((time_sec - start_time_) / max_time_, 0.), 1.);
       // Min-jerk 5th-order polynomial transformation

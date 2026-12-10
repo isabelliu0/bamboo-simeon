@@ -150,6 +150,29 @@ conda activate bamboo
 python -m bamboo.examples.gripper
 ```
 
+### Trajectory log and clocks
+
+`execute_joint_impedance_path` blocks until the trajectory ends and returns the arm's motion during it: the reply has a `log` with one row per 1 kHz control tick, from the first tick to the one that ended the trajectory. It is also sent when the trajectory fails (torque limit, reflex, exception), up to the abort.
+
+```python
+result = client.execute_joint_impedance_path(joint_confs, durations=[2.0, 2.0])
+log = result.get("log")  # absent from servers without logging
+```
+
+| key | shape | content |
+| --- | --- | --- |
+| `t` | (n,) | control computer's system clock at the tick, Unix seconds |
+| `time_sec` | (n,) | robot clock (libfranka `robot_state.time`), seconds; gaps show dropped ticks |
+| `q`, `dq`, `tau_J` | (n, 7) | measured joint positions (rad), velocities (rad/s), torques (Nm) |
+| `q_cmd` | (n, 7) | the interpolator's joint setpoint for the tick (rad) |
+| `O_T_EE` | (n, 16) | end-effector pose, libfranka's column-major 4x4 (`log["O_T_EE"].reshape(-1, 4, 4).transpose(0, 2, 1)` gives row-major matrices) |
+| `O_F_ext_hat_K` | (n, 6) | estimated external wrench in the base frame, [N, N, N, Nm, Nm, Nm] |
+| `truncated` | bool | the log filled up (trajectory + 10 s, at most 120 s) and later ticks were dropped |
+
+On the wire (msgpack) every column is a flat float list of n * k values, tick after tick; the client reshapes them into numpy arrays.
+
+`get_joint_states()` (and the `get_robot_state` reply's `data`) include `wall_time`: the control computer's system clock, Unix seconds, read right after the state. With `t0, s, t1` = local time before the request, `wall_time`, local time after the reply, the control computer's clock is ahead of the local clock by about `s - (t0 + t1) / 2`, uncertain by `(t1 - t0) / 2`. Older servers send no `wall_time` (the client returns `None`).
+
 ## Development Setup
 
 If you plan to contribute to Bamboo, you'll need to set up the development tools.

@@ -10,6 +10,10 @@ import zmq
 
 _log = logging.getLogger(__name__)
 
+SOCKET_TIMEOUT_MS = 5000
+# Gripper commands can take longer than 5 s
+GRIPPER_TIMEOUT_MS = 15000
+
 
 class BambooConnectionError(Exception):
     """Raised when connection to bamboo control node fails."""
@@ -37,9 +41,45 @@ class JointStates(TypedDict, total=False):
     dq: list[float]
     tau_J: list[float]
     time_sec: float
+    wall_time: float
     gripper_state: float
     gripper_is_grasped: bool
     gripper_is_moving: bool
+
+
+# Columns of the per-tick trajectory log and their width per tick. The server
+# sends each as a flat list (n * k values, tick after tick); the client returns
+# them as numpy arrays of shape (n,) for k == 1 and (n, k) otherwise.
+TRAJECTORY_LOG_COLUMNS = {
+    "t": 1,  # control computer's system clock, Unix seconds
+    "time_sec": 1,  # robot clock (libfranka robot_state.time), seconds
+    "q": 7,  # measured joint positions, rad
+    "dq": 7,  # measured joint velocities, rad/s
+    "tau_J": 7,  # measured joint torques, Nm
+    "q_cmd": 7,  # interpolator setpoint for the tick, rad
+    "O_T_EE": 16,  # EE pose, libfranka's column-major 4x4 (reshape(n, 4, 4).transpose(0, 2, 1) for row-major)
+    "O_F_ext_hat_K": 6,  # estimated external wrench in the base frame, [N, N, N, Nm, Nm, Nm]
+}
+
+
+def _parse_trajectory_log(raw: dict) -> dict:
+    """Convert the server's trajectory log (flat lists) to numpy arrays.
+
+    Returns a dict with the TRAJECTORY_LOG_COLUMNS keys present in ``raw`` as float64
+    arrays of shape (n,) or (n, k), and ``truncated`` (bool). Unknown keys pass through.
+    """
+    log: dict = {}
+    for key, value in raw.items():
+        if key in TRAJECTORY_LOG_COLUMNS:
+            width = TRAJECTORY_LOG_COLUMNS[key]
+            arr = np.asarray(value, dtype=np.float64)
+            log[key] = arr.reshape(-1) if width == 1 else arr.reshape(-1, width)
+        elif key == "truncated":
+            log[key] = bool(value)
+        else:
+            log[key] = value
+    log.setdefault("truncated", False)
+    return log
 
 
 class BambooFrankaClient:
@@ -78,7 +118,7 @@ class BambooFrankaClient:
         # Set up control socket (REQ socket for request-response)
         self.control_socket = self.zmq_context.socket(zmq.REQ)
         self.control_socket.connect(f"tcp://{self.server_ip}:{self.control_port}")
-        self.control_socket.setsockopt(zmq.RCVTIMEO, 5000)  # 5 second timeout
+        self.control_socket.setsockopt(zmq.RCVTIMEO, SOCKET_TIMEOUT_MS)
         _log.debug(f"Control client connected to {self.server_ip}:{self.control_port}")
 
         self.gripper_socket = None
@@ -89,7 +129,7 @@ class BambooFrankaClient:
             # Set up ZMQ socket for gripper commands (REQ socket for request-response)
             self.gripper_socket = self.zmq_context.socket(zmq.REQ)
             self.gripper_socket.connect(f"tcp://{self.server_ip}:{gripper_port}")
-            self.gripper_socket.setsockopt(zmq.RCVTIMEO, 5000)  # 5 second timeout
+            self.gripper_socket.setsockopt(zmq.RCVTIMEO, SOCKET_TIMEOUT_MS)
             _log.debug(f"Gripper client connected to {self.server_ip}:{gripper_port}")
 
         # Test connection by trying to receive a state message
@@ -139,11 +179,11 @@ class BambooFrankaClient:
             if self.enable_gripper and self.gripper_type == "robotiq":
                 self.gripper_socket = self.zmq_context.socket(zmq.REQ)
                 self.gripper_socket.connect(f"tcp://{self.server_ip}:{self.gripper_port}")
-                self.gripper_socket.setsockopt(zmq.RCVTIMEO, 5000)
+                self.gripper_socket.setsockopt(zmq.RCVTIMEO, SOCKET_TIMEOUT_MS)
                 _log.debug(f"Gripper socket recreated at {self.server_ip}:{self.gripper_port}")
 
         self.control_socket.connect(f"tcp://{self.server_ip}:{self.control_port}")
-        self.control_socket.setsockopt(zmq.RCVTIMEO, 5000)  # 5 second timeout
+        self.control_socket.setsockopt(zmq.RCVTIMEO, SOCKET_TIMEOUT_MS)
         _log.debug(f"Control socket reconnected to {self.server_ip}:{self.control_port}")
 
     def _test_connection(self) -> None:
@@ -170,7 +210,8 @@ class BambooFrankaClient:
             max_retries: Maximum number of retry attempts if socket becomes corrupted (default: 3)
 
         Returns:
-            dict: The latest robot state containing q, dq, tau_J, O_T_EE, time_sec
+            dict: The latest robot state containing q, dq, tau_J, O_T_EE, time_sec,
+            and wall_time (control computer's Unix time) from servers that send it
 
         Raises:
             BambooConnectionError: If server returns error or max retries exceeded
@@ -196,6 +237,8 @@ class BambooFrankaClient:
                 return response["data"]
 
             except zmq.Again:
+                # A REQ socket that missed its reply can't send again
+                self._recreate_control_socket()
                 raise BambooTimeoutError("Timeout waiting for robot state response") from None
 
             except zmq.ZMQError as e:
@@ -216,7 +259,9 @@ class BambooFrankaClient:
         """Get current robot joint states.
 
         Returns:
-            Dict with 'ee_pose', 'qpos', 'dq', 'tau_J', 'time_sec', 'gripper_state'
+            Dict with 'ee_pose', 'qpos', 'dq', 'tau_J', 'time_sec', 'wall_time', 'gripper_state'.
+            'wall_time' is the control computer's system clock (Unix seconds) when the state
+            was read, or None if the server does not send it.
 
         Raises:
             BambooConnectionError: If connection to controller fails
@@ -237,6 +282,11 @@ class BambooFrankaClient:
 
         # Extract timestamp
         time_sec = float(state_msg["time_sec"])
+
+        # Control computer's system clock (Unix seconds) when the state was read;
+        # None from a server that predates it
+        wall_time = state_msg.get("wall_time")
+        wall_time = float(wall_time) if wall_time is not None else None
 
         # Extract end-effector pose (4x4 transformation matrix)
         # Convert flat array to 4x4 matrix (column-major)
@@ -264,6 +314,7 @@ class BambooFrankaClient:
             "dq": dq,
             "tau_J": tau_J,
             "time_sec": time_sec,
+            "wall_time": wall_time,
             "gripper_state": gripper_state,
             "gripper_is_grasped": gripper_is_grasped,
             "gripper_is_moving": gripper_is_moving,
@@ -294,12 +345,12 @@ class BambooFrankaClient:
     def get_joint_positions(self) -> list[float]:
         return self.get_joint_states()["qpos"]
 
-    def _send_panda_hand_command(self, command: dict, timeout_ms: int = 5000) -> dict:
+    def _send_panda_hand_command(self, command: dict, timeout_ms: int = GRIPPER_TIMEOUT_MS) -> dict:
         """Send a command to the control node.
 
         Args:
             command: Dict with command to send
-            timeout_ms: Timeout in milliseconds
+            timeout_ms: Timeout in milliseconds (default GRIPPER_TIMEOUT_MS: a grasp can outlast 5 s)
 
         Returns:
             Dict with response from control node
@@ -326,13 +377,27 @@ class BambooFrankaClient:
                 self.control_socket.setsockopt(zmq.RCVTIMEO, old_timeout)
 
         except zmq.Again:
+            self._recreate_control_socket()
             raise BambooTimeoutError("Timeout waiting for control node response") from None
 
-    def _send_robotiq_command(self, command: dict) -> dict:
+    def _recreate_gripper_socket(self) -> None:
+        """Recreate the Robotiq gripper socket after a timeout."""
+        _log.warning("Recreating gripper socket")
+        if self.gripper_socket is not None:
+            try:
+                self.gripper_socket.close(linger=0)
+            except Exception as e:
+                _log.warning(f"Failed to close gripper socket: {e}")
+        self.gripper_socket = self.zmq_context.socket(zmq.REQ)
+        self.gripper_socket.connect(f"tcp://{self.server_ip}:{self.gripper_port}")
+        self.gripper_socket.setsockopt(zmq.RCVTIMEO, SOCKET_TIMEOUT_MS)
+
+    def _send_robotiq_command(self, command: dict, timeout_ms: int = GRIPPER_TIMEOUT_MS) -> dict:
         """Send a command to the gripper server.
 
         Args:
             command: Dict with command to send
+            timeout_ms: Timeout in milliseconds (longer than the server's own 5 s wait for a blocking move)
 
         Returns:
             Dict with response from gripper server
@@ -345,16 +410,22 @@ class BambooFrankaClient:
             raise BambooGripperError("Gripper not enabled or not connected")
 
         try:
-            # Send command
-            self.gripper_socket.send(msgpack.packb(command))
+            old_timeout = self.gripper_socket.getsockopt(zmq.RCVTIMEO)
+            self.gripper_socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
+            try:
+                # Send command
+                self.gripper_socket.send(msgpack.packb(command))
 
-            # Receive response
-            response_data = self.gripper_socket.recv()
-            response = msgpack.unpackb(response_data, raw=False)
+                # Receive response
+                response_data = self.gripper_socket.recv()
+                response = msgpack.unpackb(response_data, raw=False)
 
-            return response  # type: ignore[no-any-return]
+                return response  # type: ignore[no-any-return]
+            finally:
+                self.gripper_socket.setsockopt(zmq.RCVTIMEO, old_timeout)
 
         except zmq.Again:
+            self._recreate_gripper_socket()
             raise BambooTimeoutError("Timeout waiting for gripper server response") from None
 
     def _validate_gains(
@@ -399,7 +470,7 @@ class BambooFrankaClient:
         default_duration: float = 0.5,
         kp: np.ndarray | None = None,
         kd: np.ndarray | None = None,
-    ) -> dict[str, bool | str]:
+    ) -> dict:
         """Execute joint impedance trajectory and wait for completion.
 
         Args:
@@ -419,7 +490,12 @@ class BambooFrankaClient:
                 - np.ndarray of shape (n, 7): Use different gains per waypoint
 
         Returns:
-            Dict with 'success' (bool) and 'error' (str) if failed
+            Dict with 'success' (bool), 'error' (str) if failed, and 'log' if the server sent one
+            (also for a failed trajectory: the log runs up to the abort). 'log' maps each
+            TRAJECTORY_LOG_COLUMNS key to a numpy array with one row per 1 kHz control tick:
+            't' (n,) control computer's Unix time; 'time_sec' (n,) robot clock; 'q', 'dq',
+            'tau_J', 'q_cmd' (n, 7); 'O_T_EE' (n, 16) column-major; 'O_F_ext_hat_K' (n, 6);
+            plus 'truncated' (bool). Servers without logging send no 'log' key.
         """
         try:
             # Validate joint_confs shape
@@ -506,19 +582,28 @@ class BambooFrankaClient:
                 # Restore original timeout
                 self.control_socket.setsockopt(zmq.RCVTIMEO, old_timeout)
 
+            result: dict
             if response.get("success", False):
                 _log.debug("Trajectory completed successfully")
-                return {"success": True}
+                result = {"success": True}
             else:
                 error_msg = response.get("error", "Trajectory execution failed")
                 _log.error(
                     f"Trajectory failed: {error_msg}. \n"
                     f" You may have to restart the controller node on the machine connected to the robot."
                 )
-                return {"success": False, "error": error_msg}
+                result = {"success": False, "error": error_msg}
+            if isinstance(response.get("log"), dict):
+                # A malformed log must not turn a finished trajectory into an error
+                try:
+                    result["log"] = _parse_trajectory_log(response["log"])
+                except (TypeError, ValueError) as e:
+                    _log.warning(f"Could not parse the trajectory log: {e}")
+            return result
 
         except zmq.Again:
             _log.error("Timeout waiting for trajectory completion")
+            self._recreate_control_socket()
             return {"success": False, "error": "Timeout waiting for trajectory completion"}
         except ValueError as e:
             # Validation errors from parameter checks
@@ -526,13 +611,16 @@ class BambooFrankaClient:
             _log.error(error_msg)
             return {"success": False, "error": error_msg}
 
-    def open_gripper(self, speed: float = 0.05, force: float = 0.1, blocking: bool = True) -> dict:
+    def open_gripper(
+        self, speed: float = 0.05, force: float = 0.1, blocking: bool = True, width: float | None = None
+    ) -> dict:
         """Open the gripper.
 
         Args:
             speed: Gripper opening speed (0.0 to 1.0 for robotiq, 0.01 to 0.1 for panda hand)
             force: Gripper force (Robotiq only)
             blocking: Whether to block until gripper finishes (Robotiq only, Franka always blocks)
+            width: Opening (m); default fully open (0.08 Franka Hand, 0.085 Robotiq 2F-85)
 
         Returns:
             Dict with response from gripper
@@ -547,30 +635,42 @@ class BambooFrankaClient:
         if self.gripper_type == "franka":
             command = {
                 "command": "open_gripper",
-                "width": 0.08,  # Max width for Franka Hand
+                "width": 0.08 if width is None else float(width),
                 "speed": speed,
             }
             return self._send_panda_hand_command(command)
         else:
             command = {
                 "command": "open_gripper",
-                "width": 0.085,  # Max width for Robotiq 2F-85
+                "width": 0.085 if width is None else float(width),
                 "speed": speed,
                 "force": force,
                 "blocking": blocking,
             }
             return self._send_robotiq_command(command)
 
-    def close_gripper(self, speed: float = 0.05, force: float = 0.8, blocking: bool = True) -> dict:
+    def close_gripper(
+        self,
+        speed: float = 0.05,
+        force: float = 0.8,
+        blocking: bool = True,
+        expected_width: float | None = None,
+        width_tolerance: float = 0.005,
+    ) -> dict:
         """Close the gripper.
 
         Args:
             speed: Gripper closing speed (0.0 to 1.0 for robotiq, 0.01 to 0.1 for panda hand)
             force: Gripper force (0.0 to 1.0, mapped to 5-70N for Franka)
             blocking: Whether to block until gripper finishes (Robotiq only, Franka always blocks)
+            expected_width: Franka Hand only. The object's width (m): the grasp succeeds only if the fingers stop
+                within width_tolerance of it. Without it the server accepts any width from 0 to 0.08 m, so
+                'success' is True even when the fingers close on nothing.
+            width_tolerance: Allowed difference (m) from expected_width, either way.
 
         Returns:
-            Dict with response from gripper
+            Dict with response from gripper. Franka Hand servers from this version on also return 'width', where
+            the fingers stopped (m).
 
         Raises:
             BambooGripperError: If gripper not enabled or command fails
@@ -585,15 +685,20 @@ class BambooFrankaClient:
                 "speed": speed,
                 "force": force,  # Will be converted to Newtons in C++ (5-70N)
             }
+            if expected_width is not None:
+                command["width"] = float(expected_width)
+                command["epsilon_inner"] = float(width_tolerance)
+                command["epsilon_outer"] = float(width_tolerance)
             return self._send_panda_hand_command(command)
-        else:
-            command = {
-                "command": "close_gripper",
-                "speed": speed,
-                "force": force,
-                "blocking": blocking,
-            }
-            return self._send_robotiq_command(command)
+        if expected_width is not None:
+            _log.warning("expected_width is only supported for the Franka Hand; ignored")
+        command = {
+            "command": "close_gripper",
+            "speed": speed,
+            "force": force,
+            "blocking": blocking,
+        }
+        return self._send_robotiq_command(command)
 
     def get_gripper_state(self) -> dict:
         """Get current gripper state.

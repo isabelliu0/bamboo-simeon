@@ -1,5 +1,6 @@
 // Joint Impedance control
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -63,6 +64,17 @@ void signalHandler(int signal) {
   }
 }
 
+// System clock as Unix seconds. Used for the trajectory log and wall_time so
+// a client can line robot data up with its own clock.
+inline double wallTimeSec() {
+  return std::chrono::duration<double>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// Tolerance (s) for floating-point rounding when comparing times
+constexpr double kTickTolerance = 1e-6;
+
 // Server implementation
 class BambooControlServer {
 private:
@@ -90,6 +102,14 @@ private:
   // Low-pass filter frequency for acceleration
   const double diff_low_pass_freq_ = 30.0; // Hz
 
+  // Per-tick log of the last trajectory (see bamboo_msgs::TrajectoryLog).
+  // Its columns are reserved before the control loop starts, so recording a
+  // tick never allocates; once full, ticks are dropped and truncated is set.
+  bamboo_msgs::TrajectoryLog traj_log_;
+  std::size_t traj_log_capacity_ = 0;  // rows
+  const double log_margin_sec_ = 10.0; // beyond the trajectory, for settling
+  const double log_max_sec_ = 120.0;   // hard cap on the rows reserved
+
 public:
   BambooControlServer(franka::Robot *robot, franka::Model *model,
                       franka::Gripper *gripper,
@@ -115,6 +135,7 @@ public:
     try {
       // Get current robot state
       franka::RobotState current_state = robot_->readOnce();
+      const double wall_time = wallTimeSec();
 
       bamboo_msgs::RobotState state_msg;
 
@@ -136,6 +157,7 @@ public:
 
       // Add timing information
       state_msg.time_sec = current_state.time.toSec();
+      state_msg.wall_time = wall_time;
 
       return state_msg;
     } catch (const franka::Exception &e) {
@@ -149,6 +171,10 @@ public:
       const bamboo_msgs::TrajectoryRequest &request) {
     std::cout << "[SERVER] Received trajectory with "
               << request.waypoints.size() << " waypoints" << std::endl;
+
+    // Drop the previous trajectory's log, so a request that fails before the
+    // control loop starts replies with an empty log, not a stale one.
+    clearTrajectoryLog();
 
     try {
       // Check if already running
@@ -275,17 +301,19 @@ public:
     }
   }
 
-  bool CloseGripper(double speed, double force) {
+  // Succeeds if the fingers stop within [width - epsilon_inner, width + epsilon_outer]
+  bool CloseGripper(double speed, double force, double width = 0.0,
+                    double epsilon_inner = 0.08, double epsilon_outer = 0.08) {
     std::cout << "[SERVER] Closing gripper: speed=" << speed
-              << "m/s, force=" << force << "N" << std::endl;
+              << "m/s, force=" << force << "N, width=" << width
+              << "m (-" << epsilon_inner << "/+" << epsilon_outer << ")"
+              << std::endl;
     try {
       if (!gripper_) {
         throw std::runtime_error("Gripper not initialized");
       }
-      // epsilon is set such that the grasp succeeds if the gripper_width is
-      // b/w (0.0 - 0.08, 0.0 + 0.08). this way we don't throw when
-      // grasping large objects
-      return gripper_->grasp(0.0, speed, force, 0.08, 0.08);
+      return gripper_->grasp(width, speed, force, epsilon_inner,
+                             epsilon_outer);
     } catch (const franka::Exception &e) {
       std::cerr << "[SERVER] Franka exception during gripper close: "
                 << e.what() << std::endl;
@@ -317,7 +345,76 @@ public:
     }
   }
 
+  // Log of the last trajectory, up to its last control tick (also when it
+  // aborted); empty if the last request never reached the control loop.
+  const bamboo_msgs::TrajectoryLog &LastTrajectoryLog() const {
+    return traj_log_;
+  }
+
 private:
+  void clearTrajectoryLog() {
+    // clear() keeps the columns' capacity for the next trajectory
+    traj_log_.t.clear();
+    traj_log_.time_sec.clear();
+    traj_log_.q.clear();
+    traj_log_.dq.clear();
+    traj_log_.tau_J.clear();
+    traj_log_.q_cmd.clear();
+    traj_log_.O_T_EE.clear();
+    traj_log_.O_F_ext_hat_K.clear();
+    traj_log_.truncated = false;
+    traj_log_capacity_ = 0;
+  }
+
+  // Called before the control loop (may allocate): room for `rows` ticks.
+  void reserveTrajectoryLog(std::size_t rows) {
+    clearTrajectoryLog();
+    traj_log_.t.reserve(rows);
+    traj_log_.time_sec.reserve(rows);
+    traj_log_.q.reserve(rows * 7);
+    traj_log_.dq.reserve(rows * 7);
+    traj_log_.tau_J.reserve(rows * 7);
+    traj_log_.q_cmd.reserve(rows * 7);
+    traj_log_.O_T_EE.reserve(rows * 16);
+    traj_log_.O_F_ext_hat_K.reserve(rows * 6);
+    traj_log_capacity_ = rows;
+  }
+
+  // Called from the control callback: appends one row without allocating
+  // (the columns are reserved), or drops it once the log is full.
+  void recordTick(const franka::RobotState &robot_state,
+                  const Eigen::Matrix<double, 7, 1> &q_cmd) {
+    if (traj_log_.t.size() >= traj_log_capacity_) {
+      traj_log_.truncated = true;
+      return;
+    }
+    traj_log_.t.push_back(wallTimeSec());
+    traj_log_.time_sec.push_back(robot_state.time.toSec());
+    for (std::size_t i = 0; i < 7; ++i) {
+      traj_log_.q.push_back(robot_state.q[i]);
+      traj_log_.dq.push_back(robot_state.dq[i]);
+      traj_log_.tau_J.push_back(robot_state.tau_J[i]);
+      traj_log_.q_cmd.push_back(q_cmd(i));
+    }
+    for (std::size_t i = 0; i < 16; ++i) {
+      traj_log_.O_T_EE.push_back(robot_state.O_T_EE[i]);
+    }
+    for (std::size_t i = 0; i < 6; ++i) {
+      traj_log_.O_F_ext_hat_K.push_back(robot_state.O_F_ext_hat_K[i]);
+    }
+  }
+
+  // Overwrites the q_cmd of the row recordTick just appended (if it did).
+  void setLastTickCommand(const Eigen::Matrix<double, 7, 1> &q_cmd) {
+    if (traj_log_.t.empty() || traj_log_.q_cmd.size() < 7) {
+      return;
+    }
+    const std::size_t row = traj_log_.q_cmd.size() - 7;
+    for (std::size_t i = 0; i < 7; ++i) {
+      traj_log_.q_cmd[row + i] = q_cmd(i);
+    }
+  }
+
   bool executeTrajectory(
       const std::vector<Eigen::Matrix<double, 7, 1>> &goals,
       const std::vector<Eigen::Matrix<double, 7, 1>> &velocities,
@@ -351,6 +448,26 @@ private:
     double final_ee_position_error_m = 0.0;
     double final_ee_orientation_error_rad = 0.0;
 
+    // Start from where the arm is now. q_current_ is otherwise only updated
+    // inside a trajectory's control loop, so it is stale after the arm moves
+    // any other way (hand guiding, Desk, a trajectory that aborted early), and
+    // the first setpoint would jump to that old pose.
+    q_current_ = Eigen::VectorXd::Map(robot_->readOnce().q.data(), 7);
+
+    // Reserve the per-tick log for the whole trajectory plus settling time
+    // (1 kHz), so the control callback never allocates.
+    double total_duration = 0.0;
+    for (double d : durations) {
+      total_duration += d;
+    }
+    const double log_sec =
+        std::min(total_duration + log_margin_sec_, log_max_sec_);
+    reserveTrajectoryLog(static_cast<std::size_t>(std::ceil(log_sec * 1000.0)));
+
+    // Setpoint of the last tick; logged as a tick's q_cmd until that tick
+    // computes its own (i.e. only if the tick aborts before the interpolator)
+    Eigen::Matrix<double, 7, 1> q_cmd_last = q_current_;
+
     // Initialize first waypoint
     q_goal_ = goals[0];
     Eigen::Matrix<double, 7, 1> velocity_start =
@@ -358,6 +475,7 @@ private:
     Eigen::Matrix<double, 7, 1> velocity_goal =
         velocities.empty() ? Eigen::Matrix<double, 7, 1>::Zero()
                            : velocities[0];
+    interpolator_->StartNewTrajectory();
     interpolator_->Reset(control_time, q_current_, q_goal_, velocity_start,
                          velocity_goal, traj_rate_, durations[0]);
 
@@ -379,6 +497,10 @@ private:
         // Get time step
         const double dt = period.toSec();
 
+        // Log this tick first, so the tick that ends the trajectory (also by
+        // an abort below) is in the log. q_cmd is filled in once computed.
+        recordTick(robot_state, q_cmd_last);
+
         // Update time
         control_time += dt;
 
@@ -386,7 +508,8 @@ private:
         q_current_ = Eigen::VectorXd::Map(robot_state.q.data(), 7);
 
         // Check if current waypoint is complete
-        double waypoint_elapsed = control_time - waypoint_start_time;
+        double waypoint_elapsed =
+            control_time - waypoint_start_time + kTickTolerance;
         if (waypoint_elapsed >= durations[current_waypoint]) {
           if (log_err_) {
             // Log joint error for waypoint that timed out
@@ -482,6 +605,8 @@ private:
         Eigen::Matrix<double, 7, 1> q_desired;
         Eigen::Matrix<double, 7, 1> dq_desired;
         interpolator_->GetNextStep(control_time, q_desired, dq_desired);
+        q_cmd_last = q_desired;
+        setLastTickCommand(q_desired);
 
         // Compute desired acceleration via finite differencing
         Eigen::Matrix<double, 7, 1> ddq_desired =
@@ -677,21 +802,31 @@ msgpack::sbuffer handleExecuteTrajectory(
     it->second.convert(traj_req);
   }
 
-  bool success = server.ExecuteJointImpedanceTrajectory(traj_req);
+  // A failed trajectory still replies with its log (up to the abort), so
+  // catch here instead of letting RunServer reply with a bare error.
+  bool success = false;
+  std::string error;
+  try {
+    success = server.ExecuteJointImpedanceTrajectory(traj_req);
+    if (!success) {
+      error = "Joint limit violated during trajectory execution";
+    }
+  } catch (const std::exception &e) {
+    success = false;
+    error = e.what();
+  }
 
   msgpack::sbuffer response_buf;
   msgpack::packer<msgpack::sbuffer> packer(response_buf);
 
-  packer.pack_map(2);
+  // "log": bamboo_msgs::TrajectoryLog, a map of flat per-tick columns
+  packer.pack_map(3);
   packer.pack("success");
   packer.pack(success);
   packer.pack("error");
-  if (!success) {
-    packer.pack(
-        std::string("Joint limit violated during trajectory execution"));
-  } else {
-    packer.pack(std::string(""));
-  }
+  packer.pack(error);
+  packer.pack("log");
+  packer.pack(server.LastTrajectoryLog());
 
   return response_buf;
 }
@@ -745,14 +880,35 @@ handleCloseGripper(BambooControlServer &server,
     force = 5.0 + force_normalized * 65.0;
   }
 
-  bool success = server.CloseGripper(speed, force);
+  // Optional expected width and tolerances (m)
+  double width = 0.0;
+  double epsilon_inner = 0.08;
+  double epsilon_outer = 0.08;
+  auto it_width = request_map.find("width");
+  if (it_width != request_map.end()) {
+    it_width->second.convert(width);
+  }
+  auto it_inner = request_map.find("epsilon_inner");
+  if (it_inner != request_map.end()) {
+    it_inner->second.convert(epsilon_inner);
+  }
+  auto it_outer = request_map.find("epsilon_outer");
+  if (it_outer != request_map.end()) {
+    it_outer->second.convert(epsilon_outer);
+  }
+
+  bool success =
+      server.CloseGripper(speed, force, width, epsilon_inner, epsilon_outer);
+  double final_width = server.GetGripperState()["width"];
 
   msgpack::sbuffer response_buf;
   msgpack::packer<msgpack::sbuffer> packer(response_buf);
 
-  packer.pack_map(1);
+  packer.pack_map(2);
   packer.pack("success");
   packer.pack(success);
+  packer.pack("width");
+  packer.pack(final_width);
 
   return response_buf;
 }
