@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bamboo-franka-client"
-version = "0.1.1"
+version = "0.1.1+log"
 description = "Bamboo Franka Robot Control with Joint Impedance Control"
 readme = "README.md"
 license = "MIT"
@@ -43,6 +43,7 @@ dev = [
     "pre-commit>=3.0.0",
     "ruff>=0.6.0",
     "mypy>=1.0.0",
+    "pytest",
     # Build and publish tools
     "build",
     "twine",
@@ -63,6 +64,10 @@ exclude = ["controller"]
 
 
 # Development tool configurations
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
 [tool.ruff]
 line-length = 120
 target-version = "py38"

@@ -37,9 +37,45 @@ class JointStates(TypedDict, total=False):
     dq: list[float]
     tau_J: list[float]
     time_sec: float
+    wall_time: float
     gripper_state: float
     gripper_is_grasped: bool
     gripper_is_moving: bool
+
+
+# Columns of the per-tick trajectory log and their width per tick. The server
+# sends each as a flat list (n * k values, tick after tick); the client returns
+# them as numpy arrays of shape (n,) for k == 1 and (n, k) otherwise.
+TRAJECTORY_LOG_COLUMNS = {
+    "t": 1,  # control computer's system clock, Unix seconds
+    "time_sec": 1,  # robot clock (libfranka robot_state.time), seconds
+    "q": 7,  # measured joint positions, rad
+    "dq": 7,  # measured joint velocities, rad/s
+    "tau_J": 7,  # measured joint torques, Nm
+    "q_cmd": 7,  # interpolator setpoint for the tick, rad
+    "O_T_EE": 16,  # EE pose, libfranka's column-major 4x4 (reshape(n, 4, 4).transpose(0, 2, 1) for row-major)
+    "O_F_ext_hat_K": 6,  # estimated external wrench in the base frame, [N, N, N, Nm, Nm, Nm]
+}
+
+
+def _parse_trajectory_log(raw: dict) -> dict:
+    """Convert the server's trajectory log (flat lists) to numpy arrays.
+
+    Returns a dict with the TRAJECTORY_LOG_COLUMNS keys present in ``raw`` as float64
+    arrays of shape (n,) or (n, k), and ``truncated`` (bool). Unknown keys pass through.
+    """
+    log: dict = {}
+    for key, value in raw.items():
+        if key in TRAJECTORY_LOG_COLUMNS:
+            width = TRAJECTORY_LOG_COLUMNS[key]
+            arr = np.asarray(value, dtype=np.float64)
+            log[key] = arr.reshape(-1) if width == 1 else arr.reshape(-1, width)
+        elif key == "truncated":
+            log[key] = bool(value)
+        else:
+            log[key] = value
+    log.setdefault("truncated", False)
+    return log
 
 
 class BambooFrankaClient:
@@ -170,7 +206,8 @@ class BambooFrankaClient:
             max_retries: Maximum number of retry attempts if socket becomes corrupted (default: 3)
 
         Returns:
-            dict: The latest robot state containing q, dq, tau_J, O_T_EE, time_sec
+            dict: The latest robot state containing q, dq, tau_J, O_T_EE, time_sec,
+            and wall_time (control computer's Unix time) from servers that send it
 
         Raises:
             BambooConnectionError: If server returns error or max retries exceeded
@@ -216,7 +253,9 @@ class BambooFrankaClient:
         """Get current robot joint states.
 
         Returns:
-            Dict with 'ee_pose', 'qpos', 'dq', 'tau_J', 'time_sec', 'gripper_state'
+            Dict with 'ee_pose', 'qpos', 'dq', 'tau_J', 'time_sec', 'wall_time', 'gripper_state'.
+            'wall_time' is the control computer's system clock (Unix seconds) when the state
+            was read, or None if the server does not send it.
 
         Raises:
             BambooConnectionError: If connection to controller fails
@@ -237,6 +276,11 @@ class BambooFrankaClient:
 
         # Extract timestamp
         time_sec = float(state_msg["time_sec"])
+
+        # Control computer's system clock (Unix seconds) when the state was read;
+        # None from a server that predates it
+        wall_time = state_msg.get("wall_time")
+        wall_time = float(wall_time) if wall_time is not None else None
 
         # Extract end-effector pose (4x4 transformation matrix)
         # Convert flat array to 4x4 matrix (column-major)
@@ -264,6 +308,7 @@ class BambooFrankaClient:
             "dq": dq,
             "tau_J": tau_J,
             "time_sec": time_sec,
+            "wall_time": wall_time,
             "gripper_state": gripper_state,
             "gripper_is_grasped": gripper_is_grasped,
             "gripper_is_moving": gripper_is_moving,
@@ -399,7 +444,7 @@ class BambooFrankaClient:
         default_duration: float = 0.5,
         kp: np.ndarray | None = None,
         kd: np.ndarray | None = None,
-    ) -> dict[str, bool | str]:
+    ) -> dict:
         """Execute joint impedance trajectory and wait for completion.
 
         Args:
@@ -419,7 +464,12 @@ class BambooFrankaClient:
                 - np.ndarray of shape (n, 7): Use different gains per waypoint
 
         Returns:
-            Dict with 'success' (bool) and 'error' (str) if failed
+            Dict with 'success' (bool), 'error' (str) if failed, and 'log' if the server sent one
+            (also for a failed trajectory: the log runs up to the abort). 'log' maps each
+            TRAJECTORY_LOG_COLUMNS key to a numpy array with one row per 1 kHz control tick:
+            't' (n,) control computer's Unix time; 'time_sec' (n,) robot clock; 'q', 'dq',
+            'tau_J', 'q_cmd' (n, 7); 'O_T_EE' (n, 16) column-major; 'O_F_ext_hat_K' (n, 6);
+            plus 'truncated' (bool). Servers without logging send no 'log' key.
         """
         try:
             # Validate joint_confs shape
@@ -506,16 +556,24 @@ class BambooFrankaClient:
                 # Restore original timeout
                 self.control_socket.setsockopt(zmq.RCVTIMEO, old_timeout)
 
+            result: dict
             if response.get("success", False):
                 _log.debug("Trajectory completed successfully")
-                return {"success": True}
+                result = {"success": True}
             else:
                 error_msg = response.get("error", "Trajectory execution failed")
                 _log.error(
                     f"Trajectory failed: {error_msg}. \n"
                     f" You may have to restart the controller node on the machine connected to the robot."
                 )
-                return {"success": False, "error": error_msg}
+                result = {"success": False, "error": error_msg}
+            if isinstance(response.get("log"), dict):
+                # A malformed log must not turn a finished trajectory into an error
+                try:
+                    result["log"] = _parse_trajectory_log(response["log"])
+                except (TypeError, ValueError) as e:
+                    _log.warning(f"Could not parse the trajectory log: {e}")
+            return result
 
         except zmq.Again:
             _log.error("Timeout waiting for trajectory completion")

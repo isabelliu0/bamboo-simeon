@@ -41,6 +41,12 @@ public:
 
   inline ~JointInterpolator() {};
 
+  // Start the next Reset() from its q_start (the measured pose) instead of
+  // chaining from the previous goal. Call at the start of every trajectory:
+  // after an aborted trajectory the arm is not at the previous goal, and
+  // chaining would make the first setpoint jump back to it.
+  inline void StartNewTrajectory() { first_goal_ = true; }
+
   inline void Reset(const double &time_sec,
                     const Eigen::Matrix<double, 7, 1> &q_start,
                     const Eigen::Matrix<double, 7, 1> &q_goal, const int &rate,
