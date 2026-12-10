@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import msgpack
 import numpy as np
+import pytest
 import zmq
 
 from bamboo.client import TRAJECTORY_LOG_COLUMNS, BambooFrankaClient
@@ -125,3 +126,53 @@ def test_joint_states_wall_time() -> None:
 def test_joint_states_without_wall_time() -> None:
     client = make_client({"success": True, "data": robot_state()})
     assert client.get_joint_states()["wall_time"] is None
+
+
+def franka_client(reply: dict) -> BambooFrankaClient:
+    client = make_client(reply)
+    client.enable_gripper = True
+    client.gripper_type = "franka"
+    return client
+
+
+def test_close_gripper_sends_the_expected_width() -> None:
+    client = franka_client({"success": True, "width": 0.0436})
+    r = client.close_gripper(speed=0.05, force=0.15, expected_width=0.044, width_tolerance=0.005)
+    assert r == {"success": True, "width": 0.0436}
+    sent = client.control_socket.sent[-1]
+    assert sent["command"] == "close_gripper"
+    assert sent["width"] == 0.044 and sent["epsilon_inner"] == 0.005 and sent["epsilon_outer"] == 0.005
+    assert client.control_socket.opts[zmq.RCVTIMEO] == 5000
+
+
+def test_close_gripper_without_a_width_keeps_the_old_message() -> None:
+    client = franka_client({"success": True})
+    client.close_gripper()
+    assert set(client.control_socket.sent[-1]) == {"command", "speed", "force"}
+
+
+def test_open_gripper_width() -> None:
+    client = franka_client({"success": True})
+    client.open_gripper(width=0.07)
+    assert client.control_socket.sent[-1]["width"] == 0.07
+    client.open_gripper()
+    assert client.control_socket.sent[-1]["width"] == 0.08
+
+
+class TimeoutSocket(FakeSocket):
+    def recv(self) -> bytes:
+        raise zmq.Again()
+
+
+def test_a_timeout_replaces_the_socket() -> None:
+    from bamboo.client import BambooTimeoutError
+
+    client = franka_client({})
+    client.control_socket = TimeoutSocket({})
+    recreated = []
+    client._recreate_control_socket = lambda: recreated.append(True)  # type: ignore[method-assign]
+    with pytest.raises(BambooTimeoutError):
+        client.get_gripper_state()
+    assert recreated == [True]
+    assert client.execute_joint_impedance_path(np.zeros((1, 7)))["success"] is False
+    assert recreated == [True, True]

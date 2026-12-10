@@ -72,6 +72,9 @@ inline double wallTimeSec() {
       .count();
 }
 
+// Tolerance (s) for floating-point rounding when comparing times
+constexpr double kTickTolerance = 1e-6;
+
 // Server implementation
 class BambooControlServer {
 private:
@@ -298,17 +301,19 @@ public:
     }
   }
 
-  bool CloseGripper(double speed, double force) {
+  // Succeeds if the fingers stop within [width - epsilon_inner, width + epsilon_outer]
+  bool CloseGripper(double speed, double force, double width = 0.0,
+                    double epsilon_inner = 0.08, double epsilon_outer = 0.08) {
     std::cout << "[SERVER] Closing gripper: speed=" << speed
-              << "m/s, force=" << force << "N" << std::endl;
+              << "m/s, force=" << force << "N, width=" << width
+              << "m (-" << epsilon_inner << "/+" << epsilon_outer << ")"
+              << std::endl;
     try {
       if (!gripper_) {
         throw std::runtime_error("Gripper not initialized");
       }
-      // epsilon is set such that the grasp succeeds if the gripper_width is
-      // b/w (0.0 - 0.08, 0.0 + 0.08). this way we don't throw when
-      // grasping large objects
-      return gripper_->grasp(0.0, speed, force, 0.08, 0.08);
+      return gripper_->grasp(width, speed, force, epsilon_inner,
+                             epsilon_outer);
     } catch (const franka::Exception &e) {
       std::cerr << "[SERVER] Franka exception during gripper close: "
                 << e.what() << std::endl;
@@ -503,7 +508,8 @@ private:
         q_current_ = Eigen::VectorXd::Map(robot_state.q.data(), 7);
 
         // Check if current waypoint is complete
-        double waypoint_elapsed = control_time - waypoint_start_time;
+        double waypoint_elapsed =
+            control_time - waypoint_start_time + kTickTolerance;
         if (waypoint_elapsed >= durations[current_waypoint]) {
           if (log_err_) {
             // Log joint error for waypoint that timed out
@@ -874,14 +880,35 @@ handleCloseGripper(BambooControlServer &server,
     force = 5.0 + force_normalized * 65.0;
   }
 
-  bool success = server.CloseGripper(speed, force);
+  // Optional expected width and tolerances (m)
+  double width = 0.0;
+  double epsilon_inner = 0.08;
+  double epsilon_outer = 0.08;
+  auto it_width = request_map.find("width");
+  if (it_width != request_map.end()) {
+    it_width->second.convert(width);
+  }
+  auto it_inner = request_map.find("epsilon_inner");
+  if (it_inner != request_map.end()) {
+    it_inner->second.convert(epsilon_inner);
+  }
+  auto it_outer = request_map.find("epsilon_outer");
+  if (it_outer != request_map.end()) {
+    it_outer->second.convert(epsilon_outer);
+  }
+
+  bool success =
+      server.CloseGripper(speed, force, width, epsilon_inner, epsilon_outer);
+  double final_width = server.GetGripperState()["width"];
 
   msgpack::sbuffer response_buf;
   msgpack::packer<msgpack::sbuffer> packer(response_buf);
 
-  packer.pack_map(1);
+  packer.pack_map(2);
   packer.pack("success");
   packer.pack(success);
+  packer.pack("width");
+  packer.pack(final_width);
 
   return response_buf;
 }

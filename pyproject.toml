@@ -38,6 +38,11 @@ server = [
     "pyserial>=3.4",
     "pymodbus==2.5.3",
 ]
+vision = [
+    # Cameras for bamboo/examples/stack_blocks.py
+    "pyrealsense2>=2.55",
+    "opencv-python-headless>=4.9",
+]
 dev = [
     # Development tools
     "pre-commit>=3.0.0",

@@ -98,7 +98,8 @@ public:
       start_ = true;
     }
 
-    if (last_time_ + dt_ <= time_sec) {
+    // tolerance for floating-point rounding
+    if (last_time_ + dt_ <= time_sec + 1e-9) {
       double t =
           std::min(std::max((time_sec - start_time_) / max_time_, 0.), 1.);
       // Min-jerk 5th-order polynomial transformation
